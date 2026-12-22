@@ -1,12 +1,11 @@
-import asyncio
+import base64
 import os
 import tempfile
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
 import yt_dlp
 
-app = FastAPI(title="Video Downloader API")
+app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
@@ -16,102 +15,56 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-TEMP_DIR = os.path.join(tempfile.gettempdir(), "video_downloads")
-os.makedirs(TEMP_DIR, exist_ok=True)
+def resolve_cookie_file() -> str | None:
+    for path in ("/etc/secrets/cookies.txt", os.getenv("COOKIES_FILE", "")):
+        if path and os.path.exists(path) and os.path.getsize(path) > 0:
+            return path
+    b64 = os.getenv("COOKIES_B64")
+    if b64:
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
+        tmp.write(base64.b64decode(b64))
+        tmp.close()
+        return tmp.name
+    return None
 
-
-@app.get("/")
-@app.get("/Home")
-async def home():
-  return {"status": "ok", "service": "Video Downloader API"}
-
+def base_ydl_opts(cookie_path: str | None) -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 20,
+        "retries": 3,
+        "concurrent_fragment_downloads": 4,
+        "http_chunk_size": 10485760,
+        "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+        "merge_output_format": "mp4",
+    }
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
+    return opts
 
 @app.get("/health")
-async def health():
-  return {"status": "healthy"}
-
-
-@app.get("/info", tags=["Video"])
-async def get_video_info(url: str):
-  def _extract():
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
-      return ydl.extract_info(url, download=False)
-
-  try:
-    info = await asyncio.to_thread(_extract)
-    formats = [
-        {
-            "format_id": f.get("format_id"),
-            "ext": f.get("ext"),
-            "quality": f.get("resolution") or f.get("format_note"),
-            "filesize": f.get("filesize"),
-            "has_video": f.get("vcodec") != "none",
-            "has_audio": f.get("acodec") != "none",
-        }
-        for f in (info.get("formats") or [])
-    ]
+def health():
     return {
-        "status": "success",
-        "title": info.get("title", "Unknown Title"),
-        "duration": info.get("duration"),
-        "thumbnail": info.get("thumbnail"),
-        "uploader": info.get("uploader"),
-        "formats": formats,
+        "ok": True,
+        "yt_dlp_version": yt_dlp.version.__version__,
+        "cookies_active": bool(resolve_cookie_file()),
     }
-  except Exception as e:
-    raise HTTPException(
-        status_code=400, detail=f"Could not fetch video info: {str(e)}"
-    )
 
-
-@app.get("/download", tags=["Video"])
-async def download_video(url: str, format_id: str = "best"):
-  filename = f"{os.urandom(8).hex()}.mp4"
-  filepath = os.path.join(TEMP_DIR, filename)
-
-  ydl_opts = {
-      "format": format_id,
-      "outtmpl": filepath,
-      "quiet": True,
-      "no_warnings": True,
-      "merge_output_format": "mp4",
-  }
-
-  def _download():
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-      info = ydl.extract_info(url, download=True)
-      actual_path = ydl.prepare_filename(info)
-    return actual_path if os.path.exists(actual_path) else filepath
-
-  try:
-    actual_path = await asyncio.to_thread(_download)
-  except Exception as e:
-    raise HTTPException(status_code=500, detail=f"Download failed: {str(e)}")
-
-  def cleanup():
+@app.post("/info")
+def info(payload: dict):
+    url = (payload or {}).get("url")
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+    opts = base_ydl_opts(resolve_cookie_file())
+    opts["skip_download"] = True
     try:
-      if os.path.exists(actual_path):
-        os.remove(actual_path)
-    except Exception:
-      pass
-
-  async def streamer():
-    try:
-      with open(actual_path, "rb") as f:
-        while chunk := f.read(1024 * 1024):
-          yield chunk
-    finally:
-      cleanup()
-
-  return StreamingResponse(
-      streamer(),
-      media_type="video/mp4",
-      headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-  )
-
-
-if __name__ == "__main__":
-  import uvicorn
-
-  port = int(os.environ.get("PORT", 8000))
-  uvicorn.run(app, host="0.0.0.0", port=port)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            data = ydl.extract_info(url, download=False)
+            return {
+                "title": data.get("title"),
+                "duration": data.get("duration"),
+                "filesize_approx": data.get("filesize_approx"),
+                "webpage_url": data.get("webpage_url"),
+            }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail={"error_code": "YTDLP_FAILED", "message": str(e)})
