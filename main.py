@@ -50,7 +50,7 @@ def health():
         "cookies_active": bool(resolve_cookie_file()),
     }
 
-@app.post("/info")
+@app.api_route(" /info", methods=["GET", "POST"])
 def info(payload: dict):
     url = (payload or {}).get("url")
     if not url:
