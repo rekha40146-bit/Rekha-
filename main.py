@@ -50,14 +50,10 @@ def health():
         "cookies_active": bool(resolve_cookie_file()),
     }
 
-@app.api_route(" /info", methods=["GET", "POST"])
-def info(payload: dict):
-    url = (payload or {}).get("url")
-    if not url:
-        raise HTTPException(status_code=400, detail="url is required")
-    opts = base_ydl_opts(resolve_cookie_file())
-    opts["skip_download"] = True
-    try:
+@app.get("/info")
+def info(url: str):
+    
+      try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             data = ydl.extract_info(url, download=False)
             return {
