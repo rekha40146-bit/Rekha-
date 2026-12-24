@@ -1,69 +1,112 @@
-def resolve_cookie_file() -> Optional[str]:
-    import base64
-    import tempfile
+import os
+import tempfile
+from typing import Any, Dict, List, Optional
 
-    for path in ("/etc/secrets/cookies.txt", os.getenv("COOKIES_FILE", "")):
-        if path and os.path.exists(path) and os.path.getsize(path) > 0:
-            return path
-    b64 = os.getenv("COOKIES_B64")
-    if b64:
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
-        tmp.write(base64.b64decode(b64))
-        tmp.close()
-        return tmp.name
-    return None
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, HttpUrl
+import yt_dlp
+
+app = FastAPI(
+    title="Media Downloader API",
+    version="1.1.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # प्रोडक्शन में अपने Lovable/फ्रंटएंड डोमेन तक सीमित करें
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-def get_ydl_opts(cookie_path: Optional[str] = None) -> Dict[str, Any]:
-    opts = {
+class ExtractRequest(BaseModel):
+    url: HttpUrl
+    include_formats: bool = True
+
+
+def _build_ydl_opts(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
-        "socket_timeout": 20,
-        "retries": 3,
-        "concurrent_fragment_downloads": 4,
-        "http_chunk_size": 10485760,
-        "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "socket_timeout": 30,
     }
-    if cookie_path:
-        opts["cookiefile"] = cookie_path
+    if extra:
+        opts.update(extra)
     return opts
 
 
-@app.get("/info")
-def get_info(url: str) -> Dict[str, Any]:
-    cookie_path = resolve_cookie_file()
-    opts = get_ydl_opts(cookie_path)
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            data = ydl.extract_info(url, download=False)
-            return {
-                "title": data.get("title"),
-                "duration": data.get("duration"),
-                "filesize_approx": data.get("filesize_approx"),
-                "webpage_url": data.get("webpage_url"),
-            }
-    except Exception as exc:
-        raise HTTPException(
-            status_code=400,
-            detail={"error_code": "YTDLP_FAILED", "message": str(exc)},
-        ) from exc
+@app.get("/health")
+def health_check() -> Dict[str, str]:
+    return {"status": "ok"}
 
 
-@app.get("/download")
-def get_download_url(url: str) -> Dict[str, Any]:
-    cookie_path = resolve_cookie_file()
-    opts = get_ydl_opts(cookie_path)
+@app.post("/api/info")
+def extract_info(payload: ExtractRequest) -> Dict[str, Any]:
+    url = str(payload.url)
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            data = ydl.extract_info(url, download=False)
-            return {
-                "title": data.get("title"),
-                "download_url": data.get("url"),
-                "ext": data.get("ext"),
-            }
+        with yt_dlp.YoutubeDL(_build_ydl_opts({"skip_download": True})) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except yt_dlp.utils.DownloadError as exc:
+        raise HTTPException(status_code=400, detail=f"Extraction failed: {exc}") from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=400,
-            detail={"error_code": "YTDLP_FAILED", "message": str(exc)},
-        ) from exc
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}") from exc
+
+    formats: List[Dict[str, Any]] = []
+    if payload.include_formats:
+        for fmt in info.get("formats") or []:
+            if not fmt.get("url"):
+                continue
+            formats.append(
+                {
+                    "format_id": fmt.get("format_id"),
+                    "ext": fmt.get("ext"),
+                    "resolution": fmt.get("resolution") or fmt.get("format_note"),
+                    "vcodec": fmt.get("vcodec"),
+                    "acodec": fmt.get("acodec"),
+                    "filesize": fmt.get("filesize") or fmt.get("filesize_approx"),
+                }
+            )
+
+    return {
+        "id": info.get("id"),
+        "title": info.get("title"),
+        "uploader": info.get("uploader"),
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "webpage_url": info.get("webpage_url") or url,
+        "formats": formats,
+    }
+
+
+@app.get("/api/download")
+def download_media(
+    url: HttpUrl = Query(...),
+    format_id: Optional[str] = Query(default=None),
+) -> FileResponse:
+    target_url = str(url)
+    tmp_dir = tempfile.mkdtemp(prefix="ytdlp_")
+    out_template = os.path.join(tmp_dir, "%(title).80s.%(ext)s")
+
+    ydl_extra: Dict[str, Any] = {
+        "outtmpl": out_template,
+        "format": format_id or "best[ext=mp4]/best",
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(_build_ydl_opts(ydl_extra)) as ydl:
+            info = ydl.extract_info(target_url, download=True)
+            filepath = ydl.prepare_filename(info)
+    except yt_dlp.utils.DownloadError as exc:
+        raise HTTPException(status_code=400, detail=f"Download failed: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}") from exc
+
+    if not os.path.exists(filepath):
+        raise HTTPException(status_code=500, detail="Downloaded file not found on server")
+
+    filename = os.path.basename(filepath)
+    return FileResponse(path=filepath, filename=filename, media_type="application/octet-stream")
