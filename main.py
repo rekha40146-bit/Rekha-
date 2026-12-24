@@ -6,16 +6,14 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, HttpUrl
+from starlette.background import BackgroundTask
 import yt_dlp
 
-app = FastAPI(
-    title="Media Downloader API",
-    version="1.1.0",
-)
+app = FastAPI(title="Media Downloader API", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # प्रोडक्शन में अपने Lovable/फ्रंटएंड डोमेन तक सीमित करें
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -27,7 +25,7 @@ class ExtractRequest(BaseModel):
     include_formats: bool = True
 
 
-def _build_ydl_opts(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _ydl_opts(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -40,7 +38,7 @@ def _build_ydl_opts(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 
 
 @app.get("/health")
-def health_check() -> Dict[str, str]:
+def health() -> Dict[str, str]:
     return {"status": "ok"}
 
 
@@ -48,7 +46,7 @@ def health_check() -> Dict[str, str]:
 def extract_info(payload: ExtractRequest) -> Dict[str, Any]:
     url = str(payload.url)
     try:
-        with yt_dlp.YoutubeDL(_build_ydl_opts({"skip_download": True})) as ydl:
+        with yt_dlp.YoutubeDL(_ydl_opts({"skip_download": True})) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as exc:
         raise HTTPException(status_code=400, detail=f"Extraction failed: {exc}") from exc
@@ -91,13 +89,10 @@ def download_media(
     tmp_dir = tempfile.mkdtemp(prefix="ytdlp_")
     out_template = os.path.join(tmp_dir, "%(title).80s.%(ext)s")
 
-    ydl_extra: Dict[str, Any] = {
-        "outtmpl": out_template,
-        "format": format_id or "best[ext=mp4]/best",
-    }
-
     try:
-        with yt_dlp.YoutubeDL(_build_ydl_opts(ydl_extra)) as ydl:
+        with yt_dlp.YoutubeDL(
+            _ydl_opts({"outtmpl": out_template, "format": format_id or "best[ext=mp4]/best"})
+        ) as ydl:
             info = ydl.extract_info(target_url, download=True)
             filepath = ydl.prepare_filename(info)
     except yt_dlp.utils.DownloadError as exc:
@@ -106,7 +101,20 @@ def download_media(
         raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}") from exc
 
     if not os.path.exists(filepath):
-        raise HTTPException(status_code=500, detail="Downloaded file not found on server")
+        raise HTTPException(status_code=500, detail="Downloaded file not found")
 
-    filename = os.path.basename(filepath)
-    return FileResponse(path=filepath, filename=filename, media_type="application/octet-stream")
+    def _cleanup() -> None:
+        try:
+            if os.path.exists(filepath):
+                os.remove(filepath)
+            if os.path.isdir(tmp_dir):
+                os.rmdir(tmp_dir)
+        except OSError:
+            pass
+
+    return FileResponse(
+        path=filepath,
+        filename=os.path.basename(filepath),
+        media_type="application/octet-stream",
+        background=BackgroundTask(_cleanup),
+    )
