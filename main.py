@@ -1,443 +1,236 @@
-import logging
+"""
+4K Downloader - video server (FastAPI + yt-dlp).
+
+Routes the website uses:
+  GET  /health                          -> {"status": "ok"}
+  POST /api/info      {"url": "..."}    -> title, uploader, duration, thumbnail, formats[]
+  GET  /api/download?url=...&format_id= -> the file
+
+Optional settings (Render -> Environment), all may be left empty:
+  YT_COOKIES  the text of a cookies.txt file from a spare YouTube account
+  YT_PROXY    a proxy address, e.g. http://user:pass@host:port
+"""
 import os
 import re
 import shutil
 import tempfile
 
-from pathlib import Path
-from typing import Optional
-from urllib.parse import urlparse
-
 import yt_dlp
-
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
+app = FastAPI(title="4K Downloader server", version="3.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-# =====================================
-# LOGGING
-# =====================================
-
-logging.basicConfig(level=logging.INFO)
-
-log = logging.getLogger("media_api")
-
-
-# =====================================
-# FASTAPI APPLICATION
-# =====================================
-
-app = FastAPI(
-    title="Media Downloader API",
-    version="2.0.0"
-)
+# YouTube blocks some "disguises" on server computers, so each one is tried in turn.
+# None means yt-dlp's own choice.
+CLIENT_SETS = [None, ["tv", "web_safari"], ["android_vr"], ["mweb"], ["ios"], ["tv_embedded"]]
+FORMAT_ID = re.compile(r"^[\w.+\-\[\]<=>/:*!~,()^$]{1,80}$")
+COOKIE_FILE = os.path.join(tempfile.gettempdir(), "yt-cookies.txt")
 
 
-# =====================================
-# CORS CONFIGURATION
-# =====================================
-
-origins = [
-    x.strip().rstrip("/")
-    for x in os.getenv(
-        "ALLOWED_ORIGINS", ""
-    ).split(",")
-    if x.strip()
-]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"]
-)
+def cookie_file():
+    text = os.environ.get("YT_COOKIES", "").strip()
+    if not text:
+        return None
+    if not os.path.exists(COOKIE_FILE):
+        with open(COOKIE_FILE, "w", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+    return COOKIE_FILE
 
 
-# =====================================
-# REQUEST MODEL
-# =====================================
-
-class ExtractRequest(BaseModel):
-
-    url: HttpUrl
-
-    include_formats: bool = True
-
-
-# =====================================
-# URL VALIDATION
-# =====================================
-
-def checked_url(value: str) -> str:
-
-    parsed = urlparse(value)
-
-    host = (parsed.hostname or "").lower()
-
-    allowed_hosts = {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "youtu.be"
+def base_options(clients):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 30,
+        "retries": 3,
+        "cachedir": False,
     }
+    if clients:
+        options["extractor_args"] = {"youtube": {"player_client": clients}}
+    cookies = cookie_file()
+    if cookies:
+        options["cookiefile"] = cookies
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    if proxy:
+        options["proxy"] = proxy
+    return options
 
-    if (
-        parsed.scheme != "https"
-        or host not in allowed_hosts
-        or parsed.port
-        or parsed.username
-        or parsed.password
-    ):
 
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Use a valid HTTPS YouTube "
-                "video or Shorts URL"
-            )
+def check_url(url):
+    if not re.match(r"^https?://[^\s]+$", url or "") or len(url) > 2000:
+        raise HTTPException(status_code=400, detail="Please send a full link that starts with https://")
+
+
+def clean_error(error):
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(error)).replace("ERROR: ", "").strip()
+    return text[:300] or "Unknown error"
+
+
+def run_with_fallback(url, extra, download):
+    """Tries every disguise until one gives real video files."""
+    last_error = "Unknown error"
+    for clients in CLIENT_SETS:
+        options = base_options(clients)
+        options.update(extra)
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=download)
+            if info and (download or info.get("formats") or info.get("url")):
+                return info
+            last_error = "No downloadable files were found for this link"
+        except Exception as error:  # yt-dlp raises many kinds of errors
+            last_error = clean_error(error)
+        if "youtu" not in url:
+            break  # the disguises only matter for YouTube
+    raise HTTPException(status_code=400, detail=last_error)
+
+
+def size_of(fmt):
+    return fmt.get("filesize") or fmt.get("filesize_approx")
+
+
+def has_video(fmt):
+    return fmt.get("vcodec") != "none" and "audio only" not in (fmt.get("resolution") or "")
+
+
+def has_audio(fmt):
+    return fmt.get("acodec") != "none"
+
+
+def height_of(fmt):
+    if fmt.get("height"):
+        return int(fmt["height"])
+    match = re.search(r"x(\d{2,5})", fmt.get("resolution") or "")
+    return int(match.group(1)) if match else None
+
+
+def build_formats(info):
+    """One ready-to-play choice per size (video + sound together), plus one audio choice."""
+    raw = [f for f in (info.get("formats") or []) if f.get("format_id") and f.get("ext") != "mhtml"]
+    raw = [f for f in raw if has_video(f) or has_audio(f)]
+
+    audios = [f for f in raw if has_audio(f) and not has_video(f)]
+    audios.sort(key=lambda f: (f.get("ext") == "m4a", f.get("abr") or f.get("tbr") or 0))
+    best_audio = audios[-1] if audios else None
+
+    by_height = {}
+    for fmt in raw:
+        if not has_video(fmt):
+            continue
+        height = height_of(fmt) or 0
+        merged = has_audio(fmt)
+        if not merged and best_audio is None:
+            continue
+        rank = (
+            merged,
+            fmt.get("ext") == "mp4",
+            str(fmt.get("vcodec") or "").startswith("avc1"),
+            fmt.get("tbr") or 0,
         )
+        if height not in by_height or rank > by_height[height][0]:
+            by_height[height] = (rank, fmt, merged)
 
-    return value
-
-
-# =====================================
-# YT-DLP CONFIGURATION
-# =====================================
-
-def options(**kwargs):
-
-    result = dict(
-
-        quiet=True,
-
-        no_warnings=False,
-
-        noplaylist=True,
-
-        socket_timeout=25,
-
-        retries=3,
-
-        fragment_retries=3,
-
-        skip_unavailable_fragments=False
-
-    )
-
-    result.update(kwargs)
-
+    result = []
+    for height in sorted(by_height):
+        _, fmt, merged = by_height[height]
+        size = size_of(fmt)
+        if merged:
+            format_id, ext = str(fmt["format_id"]), fmt.get("ext")
+        else:
+            format_id = f"{fmt['format_id']}+{best_audio['format_id']}"
+            ext = "mp4" if fmt.get("ext") == "mp4" and best_audio.get("ext") == "m4a" else "mkv"
+            if fmt.get("ext") == "webm" and best_audio.get("ext") == "webm":
+                ext = "webm"
+            audio_size = size_of(best_audio)
+            size = size + audio_size if size and audio_size else None
+        result.append({
+            "format_id": format_id,
+            "ext": ext,
+            "height": height or None,
+            "resolution": fmt.get("resolution"),
+            "filesize": size,
+            "has_video": True,
+            "has_audio": True,
+        })
+    if best_audio:
+        result.append({
+            "format_id": str(best_audio["format_id"]),
+            "ext": best_audio.get("ext"),
+            "height": None,
+            "resolution": "audio only",
+            "filesize": size_of(best_audio),
+            "has_video": False,
+            "has_audio": True,
+        })
     return result
 
 
-# =====================================
-# HEALTH CHECK
-# =====================================
+class InfoRequest(BaseModel):
+    url: str
+
+
+@app.get("/")
+def home():
+    return {"status": "ok", "message": "4K Downloader server is running"}
+
 
 @app.get("/health")
 def health():
-
     return {
-
         "status": "ok",
-
-        "version": "2.0.0",
-
-        "ffmpeg": bool(
-            shutil.which("ffmpeg")
-        ),
-
-        "deno": bool(
-            shutil.which("deno")
-        ),
-
-        "yt_dlp": yt_dlp.version.__version__
-
+        "version": app.version,
+        "yt_dlp": yt_dlp.version.__version__,
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "deno": shutil.which("deno") is not None,
+        "cookies": cookie_file() is not None,
+        "proxy": bool(os.environ.get("YT_PROXY", "").strip()),
     }
 
-
-# =====================================
-# VIDEO INFORMATION API
-# =====================================
 
 @app.post("/api/info")
-def info_endpoint(payload: ExtractRequest):
-
-    url = checked_url(str(payload.url))
-
-    try:
-
-        with yt_dlp.YoutubeDL(
-            options(skip_download=True)
-        ) as ydl:
-
-            info = ydl.extract_info(
-                url,
-                download=False
-            )
-
-        if (
-            not isinstance(info, dict)
-            or info.get("_type") == "playlist"
-        ):
-
-            raise HTTPException(
-                status_code=400,
-                detail="A single video link is required"
-            )
-
-    except yt_dlp.utils.DownloadError as exc:
-
-        log.warning(
-            "Extraction failed: %s",
-            exc
-        )
-
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Could not extract video information. "
-                "Check server logs and source availability."
-            )
-        ) from exc
-
-    formats = []
-
-    if payload.include_formats:
-
-        for f in info.get("formats") or []:
-
-            if f.get("format_id"):
-
-                formats.append({
-
-                    "format_id": f.get("format_id"),
-
-                    "ext": f.get("ext"),
-
-                    "resolution": (
-                        f.get("resolution")
-                        or f.get("format_note")
-                    ),
-
-                    "height": f.get("height"),
-
-                    "fps": f.get("fps"),
-
-                    "vcodec": f.get("vcodec"),
-
-                    "acodec": f.get("acodec"),
-
-                    "filesize": (
-                        f.get("filesize")
-                        or f.get("filesize_approx")
-                    )
-
-                })
-
+def api_info(body: InfoRequest):
+    check_url(body.url)
+    info = run_with_fallback(body.url, {}, download=False)
     return {
-
         "id": info.get("id"),
-
         "title": info.get("title"),
-
-        "uploader": info.get("uploader"),
-
+        "uploader": info.get("uploader") or info.get("channel"),
         "duration": info.get("duration"),
-
         "thumbnail": info.get("thumbnail"),
-
-        "webpage_url": (
-            info.get("webpage_url")
-            or url
-        ),
-
-        "formats": formats
-
+        "webpage_url": info.get("webpage_url") or body.url,
+        "formats": build_formats(info),
     }
 
 
-# =====================================
-# VIDEO DOWNLOAD API
-# =====================================
-
 @app.get("/api/download")
-def download_endpoint(
-
-    url: HttpUrl = Query(...),
-
-    format_id: Optional[str] = None,
-
-    quality: Optional[int] = Query(
-        None,
-        ge=144,
-        le=4320
-    )
-
-):
-
-    url = checked_url(str(url))
-
-    if format_id and quality:
-
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Use format_id or quality, "
-                "not both"
-            )
-        )
-
-    if format_id and not re.fullmatch(
-        r"[a-zA-Z0-9_.-]{1,80}",
-        format_id
-    ):
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid format_id"
-        )
-
-    if not shutil.which("ffmpeg"):
-
-        raise HTTPException(
-            status_code=503,
-            detail="FFmpeg missing from server"
-        )
-
-    directory = tempfile.mkdtemp(
-        prefix="media_"
-    )
-
+def api_download(url: str = Query(...), format_id: str = Query("best")):
+    check_url(url)
+    if not FORMAT_ID.match(format_id):
+        raise HTTPException(status_code=400, detail="Unknown format")
+    folder = tempfile.mkdtemp(prefix="dl-")
     try:
-
-        # =================================
-        # FORMAT SELECTION
-        # =================================
-
-        if quality:
-
-            selector = (
-                f"bv*[height<={quality}]"
-                f"+ba/b[height<={quality}]"
-            )
-
-        elif format_id:
-
-            selector = (
-                f"{format_id}+ba/{format_id}"
-            )
-
-        else:
-
-            selector = "bv*+ba/b"
-
-        # =================================
-        # DOWNLOAD CONFIGURATION
-        # =================================
-
-        download_options = options(
-
-            outtmpl=os.path.join(
-                directory,
-                "%(id)s.%(ext)s"
-            ),
-
-            format=selector,
-
-            merge_output_format="mkv"
-
+        run_with_fallback(
+            url,
+            {"format": format_id, "outtmpl": os.path.join(folder, "%(title).80B.%(ext)s"), "restrictfilenames": True},
+            download=True,
         )
-
-        # =================================
-        # START DOWNLOAD
-        # =================================
-
-        with yt_dlp.YoutubeDL(
-            download_options
-        ) as ydl:
-
-            ydl.extract_info(
-                url,
-                download=True
-            )
-
-        # =================================
-        # FIND DOWNLOADED FILE
-        # =================================
-
-        files = [
-
-            p for p in Path(directory).iterdir()
-
-            if p.is_file()
-
-            and not p.name.endswith(
-                (".part", ".ytdl")
-            )
-
-        ]
-
-        if len(files) != 1:
-
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "Final downloaded file not found"
-                )
-            )
-
-        final = files[0]
-
-        # =================================
-        # SEND FILE TO USER
-        # =================================
-
-        return FileResponse(
-
-            final,
-
-            filename=(
-                "video" + final.suffix
-            ),
-
-            media_type="application/octet-stream",
-
-            background=BackgroundTask(
-                shutil.rmtree,
-                directory,
-                ignore_errors=True
-            )
-
-        )
-
-    except yt_dlp.utils.DownloadError as exc:
-
-        log.warning(
-            "Download failed: %s",
-            exc
-        )
-
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Video download failed. "
-                "Check format availability "
-                "and server logs."
-            )
-        ) from exc
-
-    finally:
-
-        # Keep successful downloads until
-        # the file has been sent.
-
-        if "final" not in locals():
-
-            shutil.rmtree(
-                directory,
-                ignore_errors=True
-            )
+        files = [os.path.join(folder, name) for name in os.listdir(folder)]
+        files = [path for path in files if os.path.isfile(path) and not path.endswith(".part")]
+        if not files:
+            raise HTTPException(status_code=400, detail="The file could not be prepared")
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    path = max(files, key=os.path.getsize)
+    return FileResponse(
+        path,
+        filename=os.path.basename(path),
+        media_type="application/octet-stream",
+        background=BackgroundTask(shutil.rmtree, folder, True),
+    )
