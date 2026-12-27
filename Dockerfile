@@ -1,15 +1,27 @@
 FROM python:3.12-slim
 
-# ffmpeg joins video and sound; deno lets yt-dlp solve YouTube's puzzles.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PORT=8000 \
+    PROXY_URL="" \
+    YTDLP_COOKIES_FILE="" \
+    YTDLP_COOKIES_B64=""
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    ca-certificates \
+    curl \
+    nodejs \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 
 WORKDIR /app
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade -r requirements.txt
+RUN pip install --upgrade pip && pip install -r requirements.txt && pip install -U --pre yt-dlp
+
 COPY main.py .
 
-ENV PYTHONUNBUFFERED=1
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000}"]
+EXPOSE 8000
+
+CMD ["sh", "-c", "pip install -U --pre yt-dlp >/dev/null 2>&1 || true; exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
